@@ -25,14 +25,19 @@ class AgentResult:
     usage: dict = field(default_factory=dict)
 
 
-def build_client(base_url: str, credential):
-    """AnthropicFoundry client authenticated with Entra ID (no API key)."""
+def build_client(base_url: str, credential, max_retries: int = 6):
+    """AnthropicFoundry client authenticated with Entra ID (no API key).
+
+    The SDK retries rate limits (429) and server errors itself, with backoff.
+    The pay-as-you-go quota is small (see variables.tf), so allow more retries
+    than the SDK default of 2 before the run fails."""
     from anthropic import AnthropicFoundry
     from azure.identity import get_bearer_token_provider
 
     return AnthropicFoundry(
         azure_ad_token_provider=get_bearer_token_provider(credential, FOUNDRY_TOKEN_SCOPE),
         base_url=base_url,
+        max_retries=max_retries,
     )
 
 

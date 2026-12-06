@@ -211,6 +211,43 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn("stother", retry_prompt)
         self.assertNotIn("stdemo", retry_prompt)
 
+    def test_claude_error_keeps_diagnoses_already_written(self):
+        other = RESOURCE + "2"
+        bodies = [
+            json.dumps({**event(), "id": "evt-a"}).encode(),
+            json.dumps({**event(subject=other), "id": "evt-b"}).encode(),
+        ]
+
+        class RateLimited(Exception):
+            """Stands for anthropic.RateLimitError once the SDK's retries are spent."""
+
+        class FailingClient(ScriptedClient):
+            def create(self, **kwargs):
+                if not self.responses:
+                    raise RateLimited("429")
+                return super().create(**kwargs)
+
+        # First finding diagnosed, then Claude stays rate limited.
+        deps = self.make_deps(FailingClient([response("tool_use", tool_use("t1", "write_diagnosis", DIAGNOSIS))]))
+        with self.assertRaises(RateLimited):
+            handle_batch(bodies, session_id="sub", deps=deps)
+        blobs = deps.diagnoses_store.blobs
+        self.assertIn("events/evt-a", blobs)
+        self.assertNotIn("events/evt-b", blobs)
+        record = json.loads(next(v for k, v in blobs.items() if k.startswith("runs/")))
+        self.assertIn("RateLimited", record["error"])
+        self.assertEqual(len(record["diagnoses"]), 1)
+
+        # Redelivery: only the second finding goes to Claude.
+        deps.client = ScriptedClient([
+            response("tool_use", tool_use("t2", "write_diagnosis", {**DIAGNOSIS, "resource_id": other})),
+            response("end_turn", text("done")),
+        ])
+        handle_batch(bodies, session_id="sub", deps=deps)
+        prompt = deps.client.requests[0]["messages"][0]["content"]
+        self.assertIn(other, prompt)
+        self.assertNotIn(f'"{RESOURCE}"', prompt)
+
     def test_compliant_only_batch_does_not_call_claude(self):
         client = ScriptedClient([])
         deps = self.make_deps(client)
@@ -225,6 +262,19 @@ class AgentLoopTests(unittest.TestCase):
         toolbox = Toolbox(deps.reader, MemoryTool(InMemoryBlobStore()), InMemoryBlobStore(), "r1")
         result = run_agent(deps.client, "m", "low", toolbox, "go", max_turns=3)
         self.assertEqual(result.stop_reason, "max_turns")
+
+
+class ClientTests(unittest.TestCase):
+    def test_foundry_client_gets_the_retry_count(self):
+        try:
+            import anthropic  # noqa: F401
+            import azure.identity  # noqa: F401
+        except ImportError:
+            self.skipTest("anthropic and azure-identity are not installed")
+        from sentinel.agent import build_client
+
+        client = build_client("https://x.services.ai.azure.com/anthropic", credential=object(), max_retries=6)
+        self.assertEqual(client.max_retries, 6)
 
 
 class CommandFlagTests(unittest.TestCase):

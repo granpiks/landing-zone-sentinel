@@ -23,6 +23,19 @@ jobs:
       - run: terraform init -backend=false
       - run: terraform validate
 
+  checkov:
+    # Static security scan of the Terraform. Report-only for now: the first
+    # run lists the findings, then each one is fixed or skipped in the code
+    # with a reason (#checkov:skip=CKV_...: why) and --soft-fail is removed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install checkov
+      - run: checkov --directory infra --framework terraform --compact --soft-fail
+
   python:
     runs-on: ubuntu-latest
     steps:

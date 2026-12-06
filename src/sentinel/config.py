@@ -15,6 +15,7 @@ class Settings:
     landing_zone_scope: str
     landing_zone_subscription: str
     max_turns: int = 20
+    max_retries: int = 6
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -34,4 +35,5 @@ class Settings:
             landing_zone_scope=required("LANDING_ZONE_SCOPE"),
             landing_zone_subscription=required("LANDING_ZONE_SUBSCRIPTION"),
             max_turns=int(os.environ.get("AGENT_MAX_TURNS", "20")),
+            max_retries=int(os.environ.get("CLAUDE_MAX_RETRIES", "6")),
         )
