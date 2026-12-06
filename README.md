@@ -4,7 +4,7 @@ An always-on, read-only Claude agent that watches an Azure landing zone. When Az
 
 It applies the pattern from Anthropic's article [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) to Azure-native building blocks: an event inbox, one worker per conversation, file-based memory, and permissions held by managed identities instead of secrets.
 
-> Status: MVP. One event source (Azure Policy), one guardrail, one model. See [Roadmap](#roadmap).
+> Status: MVP, not deployed yet. The Terraform plan is validated (28 resources); deployment waits for Claude quota on Foundry. One event source, one guardrail, one model. See [Verified and open points](#verified-and-open-points) and [Roadmap](#roadmap).
 
 ## Scenario
 
@@ -92,14 +92,17 @@ Local authentication is disabled on Foundry (`disableLocalAuth`), Service Bus (`
 ### Steps
 
 ```powershell
+./scripts/bootstrap-state.ps1                         # once: state storage, writes infra/backend.hcl
 cd infra
 Copy-Item terraform.tfvars.example terraform.tfvars   # then edit it
-terraform init
+terraform init -backend-config=backend.hcl
 terraform plan -out tfplan
 terraform apply tfplan
 ```
 
 `terraform apply` creates everything, including the Claude deployment, the Event Grid subscription and the Function code (remote build).
+
+The Terraform state lives in a dedicated storage account with shared keys disabled. Terraform reads it with your Entra ID token (`use_azuread_auth = true` in [`infra/backend.tf`](infra/backend.tf)) and locks it with a blob lease, so no state file sits in a shell session or on a laptop. That account is in its own resource group and survives `terraform destroy`. To check the code without Azure, run `terraform init -backend=false` then `terraform validate`.
 
 > **Azure Marketplace.** Deploying a Claude model on Foundry subscribes to Anthropic's offer on Azure Marketplace and accepts its terms (the `modelProviderData` block, as in [Azure-Samples/claude](https://github.com/Azure-Samples/claude)). The variable `accept_anthropic_marketplace_terms` defaults to `false` and the plan fails until you set it to `true`.
 
@@ -115,7 +118,7 @@ Expect 15 to 35 minutes between creating the resource and reading the diagnosis:
 
 ## Cost
 
-Prices for Sweden Central from the Azure retail prices API (05/12/2026) and Anthropic's published Claude prices. Estimates, not measurements.
+Prices for Sweden Central from the Azure retail prices API (2026-12-05) and Anthropic's published Claude prices. Estimates, not measurements.
 
 | Item | Cost |
 | --- | --- |
@@ -132,24 +135,27 @@ Total: about 10 € per month left running, plus about $0.15 per finding. Run `t
 | --- | --- |
 | Policy state events: types, schema, `NonCompliant` filter, subject = resource ID | Verified in Microsoft Learn |
 | Event Grid to Service Bus: `SessionId` as a dynamic delivery property, managed identity delivery | Verified in Microsoft Learn; set through `azapi` because the `azurerm` event subscription does not apply delivery properties to queue endpoints |
-| Claude Sonnet 5.5 on Foundry: Hosted on Azure, Global Standard, memory tool supported, pay-as-you-go default quota 40 RPM | Verified in Microsoft Learn |
+| Claude Sonnet 5.5 on Foundry: Hosted on Azure, Global Standard, memory tool supported | Verified in Microsoft Learn |
 | Does `Reader` allow `policyStates/queryResults`? | **Tested at runtime.** Reader includes `policyStates/queryResults/read`, but the API is a POST and may require `.../action`. The tool tries Policy Insights first and falls back to Azure Resource Graph on HTTP 403. Each run record says which one answered (`policy_states_source`). |
 | Can Reader on the resource group read a subscription-level custom policy definition? | Assumed not. The assignment carries a description and a non-compliance message, so the agent has the rule's intent either way. |
 | Flex Consumption with a session-enabled Service Bus trigger and `cardinality = many` (Python v2 model) | Assumed, to confirm at first deployment |
-| `terraform validate` / `plan` | Not run yet |
+| `terraform init`, `validate`, `plan` | Verified on 2026-12-06 in Azure Cloud Shell (Terraform 1.17.0): 28 resources to add, no warnings |
+| Claude quota (`claude-sonnet-5-5`, Global Standard, Sweden Central) | **Blocking.** Microsoft Learn documents a pay-as-you-go default of 40 RPM; a new pay-as-you-go subscription showed 0. Increase requested on 2026-12-06; `terraform apply` waits for it. |
 
 ## Repository layout
 
 ```text
 infra/        Terraform: Foundry and Claude, Service Bus, Event Grid, Function, Storage, identity, RBAC, policy
+  backend.tf             remote state (azurerm backend, Entra ID auth)
 src/          Function app (Python 3.11)
   function_app.py        Service Bus trigger, sessions enabled
   sentinel/agent.py      the agent loop
   sentinel/tools.py      tool definitions and dispatch
   sentinel/azure_read.py read-only ARM, Resource Graph and Policy Insights calls
   sentinel/memory.py     memory tool handler on Blob Storage
-scripts/      demo and cleanup
+scripts/      Terraform state bootstrap, demo and cleanup
 tests/        unit tests with fakes (python -m unittest discover -s tests -t .)
+.github/      CI: terraform fmt and validate, unit tests
 ```
 
 ## Roadmap

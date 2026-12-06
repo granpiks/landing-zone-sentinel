@@ -11,13 +11,13 @@ resource "azurerm_log_analytics_workspace" "this" {
 }
 
 resource "azurerm_application_insights" "this" {
-  name                          = local.names.app_insights
-  resource_group_name           = azurerm_resource_group.platform.name
-  location                      = var.location
-  workspace_id                  = azurerm_log_analytics_workspace.this.id
-  application_type              = "other"
-  local_authentication_enabled  = false # telemetry accepted with Entra ID only
-  tags                          = var.tags
+  name                         = local.names.app_insights
+  resource_group_name          = azurerm_resource_group.platform.name
+  location                     = var.location
+  workspace_id                 = azurerm_log_analytics_workspace.this.id
+  application_type             = "other"
+  local_authentication_enabled = false # telemetry accepted with Entra ID only
+  tags                         = var.tags
 }
 
 resource "azurerm_service_plan" "this" {

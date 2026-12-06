@@ -5,6 +5,7 @@
 *.tfplan
 crash.log
 terraform.tfvars
+backend.hcl
 infra/.build/
 
 # Python
