@@ -2,6 +2,10 @@
 # one worker at a time per landing zone, in order.
 
 resource "azurerm_servicebus_namespace" "this" {
+  #checkov:skip=CKV_AZURE_204:Public network access kept for the MVP: no VNet yet (README, Known limitations). SAS keys are disabled, Entra ID only.
+  #checkov:skip=CKV_AZURE_199:Double encryption needs Premium; Standard is the cheapest tier with sessions.
+  #checkov:skip=CKV_AZURE_201:Microsoft-managed keys; customer-managed keys need Premium and are out of scope for a demo.
+  #checkov:skip=CKV_AZURE_202:A namespace identity is only used for customer-managed keys, which are not used here.
   name                = local.names.servicebus
   resource_group_name = azurerm_resource_group.platform.name
   location            = var.location

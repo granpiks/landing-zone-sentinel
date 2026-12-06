@@ -166,6 +166,7 @@ Total: about 10 € per month left running, plus about $0.15 per finding. Run `t
 - **Prompt injection is mitigated, not solved.** Resource data goes into the model's context. The read tools are fenced to the landing zone and suspicious remediation commands are flagged, but a human must still review every command before running it.
 - **At-least-once delivery.** Each event is marked once its finding has a diagnosis, and marked events are skipped on redelivery. A finding left without a diagnosis (refusal, turn limit) fails the batch: Service Bus redelivers it, up to 5 deliveries, each billed, then dead-letters it. Nothing alerts on the dead-letter queue yet. A crash between writing a diagnosis and marking its event can still produce a duplicate.
 - **Memory can be poisoned.** Text read from resources can end up in the agent's memory and influence later runs. Nothing in the code filters what the agent writes there.
+- **No network isolation.** Foundry, Service Bus and Storage keep public network access; every data-plane call needs an Entra ID token, but there is no VNet integration or private endpoint. Checkov runs in CI, and each check skipped for this reason says so in the Terraform.
 - **One resource group.** The sentinel watches a single resource group with Reader on it; several landing zones or a management group would need one deployment each, or a wider scope.
 - **Code deployed from Terraform** through `local-exec` and the Azure CLI: simple for a demo, but app and infrastructure releases are coupled.
 

@@ -21,6 +21,8 @@ resource "azurerm_application_insights" "this" {
 }
 
 resource "azurerm_service_plan" "this" {
+  #checkov:skip=CKV_AZURE_225:Flex Consumption demo: no zone redundancy, the sentinel tolerates a regional outage by redelivery.
+  #checkov:skip=CKV_AZURE_212:Flex Consumption scales from zero by design; no always-ready instances for a demo.
   name                = local.names.plan
   resource_group_name = azurerm_resource_group.platform.name
   location            = var.location
