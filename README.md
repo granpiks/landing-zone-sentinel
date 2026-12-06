@@ -6,6 +6,18 @@ It applies the pattern from Anthropic's article [Building always-on agents](http
 
 > Status: MVP, not deployed yet. The Terraform plan is validated (28 resources); deployment waits for Claude quota on Foundry. One event source, one guardrail, one model. See [Verified and open points](#verified-and-open-points) and [Roadmap](#roadmap).
 
+## Why not just Azure Policy or Defender for Cloud?
+
+They detect, and for this demo's rule they are enough: built-in policies already block anonymous blob access (`Deny`) or correct it (`Modify`) without any agent. The sentinel is not meant to replace them. It shows a pattern for what comes after detection:
+
+- **Investigate, not only detect.** Policy says a resource is non-compliant. An agent can look at the context a person would check: the resource, its tags, the assignment's intent, and (roadmap) who created it and through which deployment.
+- **Remember.** File-based memory lets it notice that a finding is recurring, or already reported.
+- **Custom rules.** Defender for Cloud can show an organization's own policies as recommendations, but their remediation text is whatever the policy author wrote. The agent reads the assignment's intent and the resource, and proposes a concrete fix.
+- **Push, not pull.** The diagnosis is written when the event arrives, without anyone opening the portal or asking a chat assistant.
+- **Read-only by construction.** Proposals for a human, which security teams accept more easily than automatic remediation in production.
+
+The storage account scenario is deliberately simple and reproducible: the point is the architecture, not this rule.
+
 ## Scenario
 
 1. Someone creates a storage account that allows anonymous blob access in the landing zone.
@@ -63,7 +75,7 @@ flowchart LR
 - **Plain Messages API loop, no Agent SDK.** The Function calls Claude with the `AnthropicFoundry` client from the `anthropic` Python package and runs its own tool loop ([`src/sentinel/agent.py`](src/sentinel/agent.py)). The Claude Agent SDK embeds the Claude Code CLI, which is heavy for a Function and gives the agent capabilities (shell, file editing) it must not have here.
 - **Explicit building blocks rather than Durable Functions.** Each piece of the pattern is an Azure resource you can point at. Microsoft Agent Framework's durable extension is a valid alternative.
 - **Claude on Foundry, Hosted on Azure** (model version `2`), so inference runs on Azure infrastructure and is billed through the Azure Marketplace.
-- **Read-only by construction.** The agent's tools are four reads plus `write_diagnosis` and `memory`, which write only to the sentinel's own storage. The managed identity holds `Reader` on the landing zone, and the tools also refuse any resource ID outside it.
+- **Read-only by construction.** The agent's tools are three reads (`get_resource`, `get_policy_states`, `get_policy_assignment`) plus `write_diagnosis` and `memory`, which write only to the sentinel's own storage. The managed identity holds `Reader` on the landing zone, and the tools also refuse any resource ID outside it.
 - **Untrusted input.** Resource names, tags and properties are attacker-controllable in a real tenant. The system prompt tells the model to treat them as data, and the tool fence above limits what a manipulated agent could read.
 
 ## Security model
@@ -102,7 +114,7 @@ terraform apply tfplan
 
 `terraform apply` creates everything, including the Claude deployment, the Event Grid subscription and the Function code (remote build).
 
-The Terraform state lives in a dedicated storage account with shared keys disabled. Terraform reads it with your Entra ID token (`use_azuread_auth = true` in [`infra/backend.tf`](infra/backend.tf)) and locks it with a blob lease, so no state file sits in a shell session or on a laptop. That account is in its own resource group and survives `terraform destroy`. To check the code without Azure, run `terraform init -backend=false` then `terraform validate`.
+The Terraform state lives in a dedicated storage account with shared keys disabled. Terraform reads it with your Entra ID token (`use_azuread_auth = true` in [`infra/backend.tf`](infra/backend.tf)) and locks it during each run (native Blob Storage locking), so no state file sits in a shell session or on a laptop. That account is in its own resource group and survives `terraform destroy`. To check the code without Azure, run `terraform init -backend=false` then `terraform validate`.
 
 > **Azure Marketplace.** Deploying a Claude model on Foundry subscribes to Anthropic's offer on Azure Marketplace and accepts its terms (the `modelProviderData` block, as in [Azure-Samples/claude](https://github.com/Azure-Samples/claude)). The variable `accept_anthropic_marketplace_terms` defaults to `false` and the plan fails until you set it to `true`.
 
@@ -160,12 +172,13 @@ tests/        unit tests with fakes (python -m unittest discover -s tests -t .)
 
 ## Roadmap
 
-1. Re-checks: the agent schedules a Service Bus message to itself ("check again in 2 hours") and closes the finding when the resource is compliant.
-2. Daily digest through a timer-triggered Function that drops an event in the inbox.
-3. Outbox: a `send` tool backed by a second queue.
-4. Human approval before any remediation, through API Management.
-5. More event sources: budget alerts, RBAC changes.
-6. Evals on recorded events, and measured costs.
+1. Ownership and origin: query Azure Resource Graph resource changes (`changedBy`, `clientType`, `operation`; last 14 days) to find who created or changed the resource and how, and point the remediation at the source, for example the Terraform module, rather than the portal. Reader on the landing zone is enough for Resource Graph; reading the Activity Log through its subscription-level API may need a subscription-scope role.
+2. Re-checks: the agent schedules a Service Bus message to itself ("check again in 2 hours") and closes the finding when the resource is compliant.
+3. Daily digest through a timer-triggered Function that drops an event in the inbox.
+4. Outbox: a `send` tool backed by a second queue.
+5. Human approval before any remediation, through API Management.
+6. More event sources: budget alerts, RBAC changes.
+7. Evals on recorded events, and measured costs.
 
 ## Credits
 
