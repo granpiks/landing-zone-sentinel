@@ -4,7 +4,7 @@ An always-on, read-only Claude agent that watches an Azure landing zone. When Az
 
 It applies the pattern from Anthropic's article [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) to Azure-native building blocks: an event inbox, one worker per conversation, file-based memory, and permissions held by managed identities instead of secrets.
 
-> Status: MVP, not deployed yet. The Terraform plan was validated on 2026-12-06 (28 resources; one role assignment added since, not re-planned); deployment waits for Claude quota on Foundry. One event source, one guardrail, one model. See [Verified and open points](#verified-and-open-points) and [Roadmap](#roadmap).
+> Status: MVP, not deployed yet. The Terraform plan was validated on 2026-12-06; the changes made since (a role assignment, blob versioning, a diagnostic setting) pass `terraform validate` and checkov in CI but are not re-planned yet. Deployment waits for Claude quota on Foundry. One event source, one guardrail, one model. See [Verified and open points](#verified-and-open-points) and [Roadmap](#roadmap).
 
 ## Why not just Azure Policy or Defender for Cloud?
 
@@ -156,7 +156,7 @@ Total: about 10 € per month left running, plus about $0.15 per finding. Run `t
 | Resource Graph `resourcechanges`: table, `changeAttributes` (`changedBy`, `clientType`, `operation`), `changes`; records available in under five minutes; actor fields can be `Unspecified` | Verified in [Microsoft Learn](https://learn.microsoft.com/azure/governance/resource-graph/how-to/get-resource-changes) |
 | Is Reader on the landing zone enough to query `resourcechanges`? How long is change history kept? Is `changedBy` set on a `Create`? | Not stated on that page. Assumed yes for Reader; to confirm at first run. The diagnosis says when the origin is unknown. `changedBy` can be a person's email: it goes in the diagnosis, never in memory. |
 | Flex Consumption with a session-enabled Service Bus trigger and `cardinality = many` (Python v2 model) | Assumed, to confirm at first deployment |
-| `terraform init`, `validate`, `plan` | Verified on 2026-12-06 in Azure Cloud Shell (Terraform 1.17.0): 28 resources to add, no warnings. `Storage Table Data Contributor` was added afterwards and is not re-planned yet |
+| `terraform init`, `validate`, `plan` | Verified on 2026-12-06 in Azure Cloud Shell (Terraform 1.17.0): 28 resources to add, no warnings. Added since and not re-planned yet: `Storage Table Data Contributor`, blob versioning and soft delete, the blob diagnostic setting. CI runs `fmt`, `validate` and checkov on every push |
 | Claude quota (`claude-sonnet-5-5`, Global Standard, Sweden Central) | **Blocking.** Microsoft Learn documents a pay-as-you-go default of 40 RPM; a new pay-as-you-go subscription showed 0. Increase requested on 2026-12-06; `terraform apply` waits for it. |
 
 ## Known limitations
@@ -183,7 +183,7 @@ src/          Function app (Python 3.11)
   sentinel/memory.py     memory tool handler on Blob Storage
 scripts/      Terraform state bootstrap, demo and cleanup
 tests/        unit tests with fakes (python -m unittest discover -s tests -t .)
-.github/      CI: terraform fmt and validate, unit tests
+.github/      CI: terraform fmt and validate, checkov (blocking), unit tests
 ```
 
 ## Roadmap
