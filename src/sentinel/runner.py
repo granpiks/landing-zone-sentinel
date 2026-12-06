@@ -1,0 +1,99 @@
+"""Wires one Service Bus batch (one landing-zone session) to one agent run."""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from .agent import AgentResult, build_client, run_agent
+from .azure_read import AzureReader
+from .blobstore import AzureBlobStore, BlobStore
+from .config import Settings
+from .events import latest_per_finding, parse_message
+from .memory import MemoryTool
+from .prompts import build_user_message
+from .tools import Toolbox
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Dependencies:
+    settings: Settings
+    client: object
+    reader: AzureReader
+    memory_store: BlobStore
+    diagnoses_store: BlobStore
+
+
+def default_dependencies() -> Dependencies:
+    from azure.identity import DefaultAzureCredential
+
+    settings = Settings.from_env()
+    # AZURE_CLIENT_ID selects the user-assigned managed identity.
+    credential = DefaultAzureCredential()
+    return Dependencies(
+        settings=settings,
+        client=build_client(settings.foundry_base_url, credential),
+        reader=AzureReader(credential, settings.landing_zone_scope, settings.landing_zone_subscription),
+        memory_store=AzureBlobStore(settings.storage_url, settings.memory_container, credential),
+        diagnoses_store=AzureBlobStore(settings.storage_url, settings.diagnoses_container, credential),
+    )
+
+
+def handle_batch(bodies: list[bytes | str], session_id: str | None, deps: Dependencies | None = None) -> AgentResult | None:
+    events = []
+    for body in bodies:
+        try:
+            events.extend(parse_message(body))
+        except (ValueError, UnicodeDecodeError):
+            log.exception("Skipping a message that is not a JSON event")
+    findings = latest_per_finding([e for e in events if e.compliance_state == "NonCompliant"])
+    if not findings:
+        log.info("Session %s: %d message(s), no non-compliant finding", session_id, len(bodies))
+        return None
+
+    deps = deps or default_dependencies()
+    run_id = uuid.uuid4().hex[:8]
+    started = datetime.now(timezone.utc)
+    toolbox = Toolbox(
+        reader=deps.reader,
+        memory=MemoryTool(deps.memory_store),
+        diagnoses=deps.diagnoses_store,
+        run_id=run_id,
+    )
+    log.info("Run %s: session=%s findings=%d", run_id, session_id, len(findings))
+
+    result = run_agent(
+        client=deps.client,
+        model=deps.settings.claude_deployment,
+        effort=deps.settings.agent_effort,
+        toolbox=toolbox,
+        user_message=build_user_message(findings, deps.settings.landing_zone_scope, run_id),
+        max_turns=deps.settings.max_turns,
+    )
+
+    # Run record: what came in, what the agent did, and which API answered
+    # the policy-state query (the Reader / queryResults test).
+    record = {
+        "run_id": run_id,
+        "session_id": session_id,
+        "started_at": started.isoformat(timespec="seconds"),
+        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "findings": [f.as_dict() for f in findings],
+        "stop_reason": result.stop_reason,
+        "turns": result.turns,
+        "usage": result.usage,
+        "diagnoses": toolbox.written,
+        "policy_states_source": deps.reader.policy_states_source,
+        "summary": result.final_text,
+    }
+    deps.diagnoses_store.write(f"runs/{started:%Y/%m/%d}/{run_id}.json", json.dumps(record, indent=2), "application/json")
+
+    if not toolbox.written:
+        log.error("Run %s ended (%s) without any diagnosis", run_id, result.stop_reason)
+    log.info("Run %s done: stop=%s turns=%d usage=%s", run_id, result.stop_reason, result.turns, result.usage)
+    return result

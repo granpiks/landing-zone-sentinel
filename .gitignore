@@ -1,0 +1,15 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+terraform.tfvars
+infra/.build/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.python_packages/
+src/local.settings.json

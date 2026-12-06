@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "swedencentral"
+
+# Deploying Claude subscribes to the Anthropic offer on Azure Marketplace.
+# Read the offer terms first, then set this to true.
+accept_anthropic_marketplace_terms = false
+claude_organization_name           = "Your organization"
+claude_country_code                = "FR"
+claude_industry                    = "technology"
+
+# Optional: your own object ID (az ad signed-in-user show --query id -o tsv)
+# to read diagnoses and memory from the CLI.
+operator_principal_id = ""

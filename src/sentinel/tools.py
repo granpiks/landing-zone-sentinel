@@ -1,0 +1,189 @@
+"""The agent's tools. All of them read; the only writes go to the sentinel's
+own storage (memory and diagnoses), never to the landing zone."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from .azure_read import ArmError, AzureReader, ScopeError
+from .blobstore import BlobStore
+from .memory import MemoryTool, ToolOutcome
+
+log = logging.getLogger(__name__)
+
+MAX_TOOL_RESULT_CHARS = 20_000
+
+MEMORY_TOOL = {"type": "memory_20250818", "name": "memory"}
+
+READ_TOOLS = [
+    {
+        "name": "get_resource",
+        "description": (
+            "Read the current configuration of one Azure resource in the watched landing zone "
+            "(type, location, SKU, tags, properties) from Azure Resource Graph. Read-only."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "resource_id": {"type": "string", "description": "Full Azure resource ID."}
+            },
+            "required": ["resource_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_policy_states",
+        "description": (
+            "List the latest Azure Policy compliance states for one resource in the watched "
+            "landing zone: every assignment that evaluated it, with its compliance state. Read-only."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "resource_id": {"type": "string", "description": "Full Azure resource ID."}
+            },
+            "required": ["resource_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_policy_assignment",
+        "description": (
+            "Read an Azure Policy assignment (display name, description, parameters, "
+            "non-compliance message) and, when readable, its policy definition rule. Read-only."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "assignment_id": {"type": "string", "description": "Full policy assignment ID."}
+            },
+            "required": ["assignment_id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+WRITE_DIAGNOSIS_TOOL = {
+    "name": "write_diagnosis",
+    "description": (
+        "Record the diagnosis for one finding (one resource and one policy assignment) in the "
+        "sentinel's diagnosis store, where operators read it. Call it exactly once per finding. "
+        "This does not change anything in Azure."
+    ),
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "resource_id": {"type": "string"},
+            "policy_assignment_id": {"type": "string"},
+            "title": {"type": "string", "description": "One line, for example 'Anonymous blob access allowed on stlzsdemo'."},
+            "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+            "problem": {"type": "string", "description": "What is non-compliant, grounded in the tool results."},
+            "risk": {"type": "string", "description": "Why it matters, for whom, and how likely the harm is."},
+            "remediation": {"type": "string", "description": "Proposed fix for a human operator, with side effects and how to verify it."},
+            "remediation_commands": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Exact commands (Azure CLI) or Terraform snippets an operator could apply.",
+            },
+            "assumptions": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Statements inferred rather than read from Azure, and tool failures.",
+            },
+            "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+        },
+        "required": [
+            "resource_id",
+            "policy_assignment_id",
+            "title",
+            "severity",
+            "problem",
+            "risk",
+            "remediation",
+            "remediation_commands",
+            "assumptions",
+            "confidence",
+        ],
+        "additionalProperties": False,
+    },
+}
+
+ALL_TOOLS = [*READ_TOOLS, WRITE_DIAGNOSIS_TOOL, MEMORY_TOOL]
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")[:60] or "resource"
+
+
+def _to_markdown(d: dict, run_id: str, written_at: str) -> str:
+    commands = "\n".join(d["remediation_commands"]) or "(none)"
+    assumptions = "\n".join(f"- {a}" for a in d["assumptions"]) or "- none"
+    return (
+        f"# {d['title']}\n\n"
+        f"- Severity: **{d['severity']}** (confidence: {d['confidence']})\n"
+        f"- Resource: `{d['resource_id']}`\n"
+        f"- Policy assignment: `{d['policy_assignment_id']}`\n"
+        f"- Run: `{run_id}`, written {written_at}\n\n"
+        f"## Problem\n\n{d['problem']}\n\n"
+        f"## Risk\n\n{d['risk']}\n\n"
+        f"## Proposed remediation (not applied)\n\n{d['remediation']}\n\n"
+        f"```\n{commands}\n```\n\n"
+        f"## Assumptions\n\n{assumptions}\n\n"
+        "_Written by landing-zone-sentinel. The agent has Reader access only and changed nothing._\n"
+    )
+
+
+@dataclass
+class Toolbox:
+    reader: AzureReader
+    memory: MemoryTool
+    diagnoses: BlobStore
+    run_id: str
+    written: list[str] = field(default_factory=list)
+
+    def execute(self, name: str, tool_input: dict) -> ToolOutcome:
+        try:
+            if name == "memory":
+                return self.memory.execute(tool_input)
+            if name == "get_resource":
+                return self._json(self.reader.get_resource(tool_input["resource_id"]))
+            if name == "get_policy_states":
+                return self._json(self.reader.get_policy_states(tool_input["resource_id"]))
+            if name == "get_policy_assignment":
+                return self._json(self.reader.get_policy_assignment(tool_input["assignment_id"]))
+            if name == "write_diagnosis":
+                return self._write_diagnosis(tool_input)
+            return ToolOutcome(f"Error: unknown tool {name}", True)
+        except (ScopeError, KeyError, TypeError) as exc:
+            return ToolOutcome(f"Error: {exc}", True)
+        except ArmError as exc:
+            log.warning("Tool %s failed: %s", name, exc)
+            return ToolOutcome(f"Error: Azure returned HTTP {exc.status}. {exc}", True)
+
+    @staticmethod
+    def _json(value: dict) -> ToolOutcome:
+        text = json.dumps(value, indent=1, default=str)
+        if len(text) > MAX_TOOL_RESULT_CHARS:
+            text = text[:MAX_TOOL_RESULT_CHARS] + "\n... (truncated)"
+        return ToolOutcome(text)
+
+    def _write_diagnosis(self, d: dict) -> ToolOutcome:
+        self.reader.check_in_scope(d["resource_id"])
+        now = datetime.now(timezone.utc)
+        written_at = now.isoformat(timespec="seconds")
+        resource_name = d["resource_id"].rstrip("/").split("/")[-1]
+        base = f"{now:%Y/%m/%d}/{now:%H%M%S}-{self.run_id}-{_slug(resource_name)}"
+        record = {**d, "run_id": self.run_id, "written_at": written_at, "applied": False}
+        self.diagnoses.write(f"{base}.json", json.dumps(record, indent=2), "application/json")
+        self.diagnoses.write(f"{base}.md", _to_markdown(d, self.run_id, written_at), "text/markdown; charset=utf-8")
+        self.written.append(f"{base}.md")
+        log.info("Diagnosis written: %s", base)
+        return ToolOutcome(f"Diagnosis recorded at diagnoses/{base}.md")
