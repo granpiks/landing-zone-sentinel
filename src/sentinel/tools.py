@@ -37,6 +37,23 @@ READ_TOOLS = [
         },
     },
     {
+        "name": "get_resource_changes",
+        "description": (
+            "Who created or changed one resource in the watched landing zone, when, with which "
+            "client (portal, CLI, Terraform), and which properties changed, from Azure Resource "
+            "Graph change history. Read-only."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "resource_id": {"type": "string", "description": "Full Azure resource ID."}
+            },
+            "required": ["resource_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "get_policy_states",
         "description": (
             "List the latest Azure Policy compliance states for one resource in the watched "
@@ -86,6 +103,10 @@ WRITE_DIAGNOSIS_TOOL = {
             "title": {"type": "string", "description": "One line, for example 'Anonymous blob access allowed on stlzsdemo'."},
             "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
             "problem": {"type": "string", "description": "What is non-compliant, grounded in the tool results."},
+            "origin": {
+                "type": "string",
+                "description": "Who made the change, when and through which client, from get_resource_changes, or why it is unknown.",
+            },
             "risk": {"type": "string", "description": "Why it matters, for whom, and how likely the harm is."},
             "remediation": {"type": "string", "description": "Proposed fix for a human operator, with side effects and how to verify it."},
             "remediation_commands": {
@@ -106,6 +127,7 @@ WRITE_DIAGNOSIS_TOOL = {
             "title",
             "severity",
             "problem",
+            "origin",
             "risk",
             "remediation",
             "remediation_commands",
@@ -119,12 +141,33 @@ WRITE_DIAGNOSIS_TOOL = {
 ALL_TOOLS = [*READ_TOOLS, WRITE_DIAGNOSIS_TOOL, MEMORY_TOOL]
 
 
+# Remediation commands are generated from resource data that anyone who can
+# edit the resource controls (names, tags, properties). Commands that chain
+# shell commands, fetch from the network, change RBAC or re-open anonymous
+# access are flagged for the operator. A heuristic, not a sandbox.
+_SUSPICIOUS_COMMAND = re.compile(
+    r"[;|&`]|\$\(|\bcurl\b|\bwget\b|role\s+assignment|--allow-blob-public-access\s+true",
+    re.IGNORECASE,
+)
+
+REVIEW_WARNING = (
+    "Review before running: generated from resource data that anyone who can edit the resource controls."
+)
+
+
+def flag_commands(commands: list[str]) -> list[str]:
+    return [c for c in commands if _SUSPICIOUS_COMMAND.search(c)]
+
+
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")[:60] or "resource"
 
 
 def _to_markdown(d: dict, run_id: str, written_at: str) -> str:
-    commands = "\n".join(d["remediation_commands"]) or "(none)"
+    flagged = set(flag_commands(d["remediation_commands"]))
+    commands = "\n".join(
+        f"# FLAGGED: review this line\n{c}" if c in flagged else c for c in d["remediation_commands"]
+    ) or "(none)"
     assumptions = "\n".join(f"- {a}" for a in d["assumptions"]) or "- none"
     return (
         f"# {d['title']}\n\n"
@@ -133,8 +176,10 @@ def _to_markdown(d: dict, run_id: str, written_at: str) -> str:
         f"- Policy assignment: `{d['policy_assignment_id']}`\n"
         f"- Run: `{run_id}`, written {written_at}\n\n"
         f"## Problem\n\n{d['problem']}\n\n"
+        f"## Origin\n\n{d['origin']}\n\n"
         f"## Risk\n\n{d['risk']}\n\n"
         f"## Proposed remediation (not applied)\n\n{d['remediation']}\n\n"
+        f"> {REVIEW_WARNING}\n\n"
         f"```\n{commands}\n```\n\n"
         f"## Assumptions\n\n{assumptions}\n\n"
         "_Written by landing-zone-sentinel. The agent has Reader access only and changed nothing._\n"
@@ -155,6 +200,8 @@ class Toolbox:
                 return self.memory.execute(tool_input)
             if name == "get_resource":
                 return self._json(self.reader.get_resource(tool_input["resource_id"]))
+            if name == "get_resource_changes":
+                return self._json(self.reader.get_resource_changes(tool_input["resource_id"]))
             if name == "get_policy_states":
                 return self._json(self.reader.get_policy_states(tool_input["resource_id"]))
             if name == "get_policy_assignment":
@@ -181,7 +228,13 @@ class Toolbox:
         written_at = now.isoformat(timespec="seconds")
         resource_name = d["resource_id"].rstrip("/").split("/")[-1]
         base = f"{now:%Y/%m/%d}/{now:%H%M%S}-{self.run_id}-{_slug(resource_name)}"
-        record = {**d, "run_id": self.run_id, "written_at": written_at, "applied": False}
+        record = {
+            **d,
+            "flagged_commands": flag_commands(d["remediation_commands"]),
+            "run_id": self.run_id,
+            "written_at": written_at,
+            "applied": False,
+        }
         self.diagnoses.write(f"{base}.json", json.dumps(record, indent=2), "application/json")
         self.diagnoses.write(f"{base}.md", _to_markdown(d, self.run_id, written_at), "text/markdown; charset=utf-8")
         self.written.append(f"{base}.md")

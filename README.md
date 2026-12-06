@@ -4,16 +4,16 @@ An always-on, read-only Claude agent that watches an Azure landing zone. When Az
 
 It applies the pattern from Anthropic's article [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) to Azure-native building blocks: an event inbox, one worker per conversation, file-based memory, and permissions held by managed identities instead of secrets.
 
-> Status: MVP, not deployed yet. The Terraform plan is validated (28 resources); deployment waits for Claude quota on Foundry. One event source, one guardrail, one model. See [Verified and open points](#verified-and-open-points) and [Roadmap](#roadmap).
+> Status: MVP, not deployed yet. The Terraform plan was validated on 2026-12-06 (28 resources; one role assignment added since, not re-planned); deployment waits for Claude quota on Foundry. One event source, one guardrail, one model. See [Verified and open points](#verified-and-open-points) and [Roadmap](#roadmap).
 
 ## Why not just Azure Policy or Defender for Cloud?
 
 They detect, and for this demo's rule they are enough: built-in policies already block anonymous blob access (`Deny`) or correct it (`Modify`) without any agent. The sentinel is not meant to replace them. It shows a pattern for what comes after detection:
 
-- **Investigate, not only detect.** Policy says a resource is non-compliant. An agent can look at the context a person would check: the resource, its tags, the assignment's intent, and (roadmap) who created it and through which deployment.
+- **Investigate, not only detect.** Policy says a resource is non-compliant. An agent can look at the context a person would check: the resource, its tags, the assignment's intent, and who created or changed it and through which client (portal, CLI, Terraform), from Resource Graph change history. A fix aimed at the pipeline that created the drift does not come back; a fix applied in the portal does.
 - **Remember.** File-based memory lets it notice that a finding is recurring, or already reported.
 - **Custom rules.** Defender for Cloud can show an organization's own policies as recommendations, but their remediation text is whatever the policy author wrote. The agent reads the assignment's intent and the resource, and proposes a concrete fix.
-- **Push, not pull.** The diagnosis is written when the event arrives, without anyone opening the portal or asking a chat assistant.
+- **Event-driven.** The diagnosis is written when the event arrives, without anyone asking a chat assistant. It lands in a blob container for now; pushing it to people (Teams, a ticket) is the outbox in the [Roadmap](#roadmap).
 - **Read-only by construction.** Proposals for a human, which security teams accept more easily than automatic remediation in production.
 
 The storage account scenario is deliberately simple and reproducible: the point is the architecture, not this rule.
@@ -24,7 +24,7 @@ The storage account scenario is deliberately simple and reproducible: the point 
 2. Azure Policy evaluates it (about 15 minutes after creation) and marks it `NonCompliant` against the assignment *Landing zone: no anonymous blob access* (effect `Audit`).
 3. Azure Policy emits `Microsoft.PolicyInsights.PolicyStateCreated`. An Event Grid system topic delivers it to a Service Bus queue, with the landing zone's subscription ID as the session ID.
 4. A Function picks up the session, so only one agent run per landing zone happens at a time, and hands the pending events to Claude.
-5. Claude reads its memory, inspects the resource, its policy states and the assignment, writes a diagnosis to Blob Storage, and updates its memory.
+5. Claude reads its memory, inspects the resource, its change history, its policy states and the assignment, writes a diagnosis to Blob Storage, and updates its memory.
 
 No step needs a person. The diagnosis lands in the `diagnoses` container as Markdown and JSON:
 
@@ -75,8 +75,8 @@ flowchart LR
 - **Plain Messages API loop, no Agent SDK.** The Function calls Claude with the `AnthropicFoundry` client from the `anthropic` Python package and runs its own tool loop ([`src/sentinel/agent.py`](src/sentinel/agent.py)). The Claude Agent SDK embeds the Claude Code CLI, which is heavy for a Function and gives the agent capabilities (shell, file editing) it must not have here.
 - **Explicit building blocks rather than Durable Functions.** Each piece of the pattern is an Azure resource you can point at. Microsoft Agent Framework's durable extension is a valid alternative.
 - **Claude on Foundry, Hosted on Azure** (model version `2`), so inference runs on Azure infrastructure and is billed through the Azure Marketplace.
-- **Read-only by construction.** The agent's tools are three reads (`get_resource`, `get_policy_states`, `get_policy_assignment`) plus `write_diagnosis` and `memory`, which write only to the sentinel's own storage. The managed identity holds `Reader` on the landing zone, and the tools also refuse any resource ID outside it.
-- **Untrusted input.** Resource names, tags and properties are attacker-controllable in a real tenant. The system prompt tells the model to treat them as data, and the tool fence above limits what a manipulated agent could read.
+- **Read-only by construction.** The agent's tools are four reads (`get_resource`, `get_resource_changes`, `get_policy_states`, `get_policy_assignment`) plus `write_diagnosis` and `memory`, which write only to the sentinel's own storage. The managed identity holds `Reader` on the landing zone, and the tools also refuse any resource ID outside it.
+- **Untrusted input.** Resource names, tags and properties are attacker-controllable in a real tenant. The system prompt tells the model to treat them as data, and the tool fence above limits what a manipulated agent could read. The real risk is the output: a human runs the proposed commands. Commands that chain shell commands, fetch from the network, change RBAC or re-open anonymous access are flagged in the diagnosis, under a warning to review every line.
 
 ## Security model
 
@@ -87,9 +87,12 @@ Every permission is in [`infra/rbac.tf`](infra/rbac.tf):
 | Sentinel (user-assigned) | Reader | Landing zone resource group | Investigate resources and policy |
 | Sentinel | Cognitive Services User | Foundry account | Call Claude with an Entra ID token |
 | Sentinel | Azure Service Bus Data Receiver | `inbox` queue | Receive events |
-| Sentinel | Storage Blob Data Owner | Sentinel storage account | Functions runtime, package, memory, diagnoses |
+| Sentinel | Storage Blob Data Owner | Sentinel storage account | Functions runtime, package, memory, diagnoses. The documented minimum for the identity-based `AzureWebJobsStorage` connection ([Microsoft Learn](https://learn.microsoft.com/azure/azure-functions/manage-connections?pivots=functions-auth-identity&tabs=host)) |
+| Sentinel | Storage Table Data Contributor | Sentinel storage account | Also required for `AzureWebJobsStorage`: the host keeps diagnostic events in Table Storage (same page) |
 | Sentinel | Monitoring Metrics Publisher | Application Insights | Telemetry with Entra ID auth |
 | Event Grid topic (system-assigned) | Azure Service Bus Data Sender | `inbox` queue | Deliver events |
+
+The agent code and the Functions host run as the same identity, so the agent process could in principle write anywhere in the sentinel's storage account, including the deployment package. What keeps it to `memory` and `diagnoses` is the tool surface (no generic write tool), not RBAC. Splitting them needs a second Function app or a second storage account; not done in the MVP.
 
 Local authentication is disabled on Foundry (`disableLocalAuth`), Service Bus (`local_auth_enabled = false`), Storage (`shared_access_key_enabled = false`) and Application Insights.
 
@@ -150,9 +153,20 @@ Total: about 10 € per month left running, plus about $0.15 per finding. Run `t
 | Claude Sonnet 5.5 on Foundry: Hosted on Azure, Global Standard, memory tool supported | Verified in Microsoft Learn |
 | Does `Reader` allow `policyStates/queryResults`? | **Tested at runtime.** Reader includes `policyStates/queryResults/read`, but the API is a POST and may require `.../action`. The tool tries Policy Insights first and falls back to Azure Resource Graph on HTTP 403. Each run record says which one answered (`policy_states_source`). |
 | Can Reader on the resource group read a subscription-level custom policy definition? | Assumed not. The assignment carries a description and a non-compliance message, so the agent has the rule's intent either way. |
+| Resource Graph `resourcechanges`: table, `changeAttributes` (`changedBy`, `clientType`, `operation`), `changes`; records available in under five minutes; actor fields can be `Unspecified` | Verified in [Microsoft Learn](https://learn.microsoft.com/azure/governance/resource-graph/how-to/get-resource-changes) |
+| Is Reader on the landing zone enough to query `resourcechanges`? How long is change history kept? Is `changedBy` set on a `Create`? | Not stated on that page. Assumed yes for Reader; to confirm at first run. The diagnosis says when the origin is unknown. `changedBy` can be a person's email: it goes in the diagnosis, never in memory. |
 | Flex Consumption with a session-enabled Service Bus trigger and `cardinality = many` (Python v2 model) | Assumed, to confirm at first deployment |
-| `terraform init`, `validate`, `plan` | Verified on 2026-12-06 in Azure Cloud Shell (Terraform 1.17.0): 28 resources to add, no warnings |
+| `terraform init`, `validate`, `plan` | Verified on 2026-12-06 in Azure Cloud Shell (Terraform 1.17.0): 28 resources to add, no warnings. `Storage Table Data Contributor` was added afterwards and is not re-planned yet |
 | Claude quota (`claude-sonnet-5-5`, Global Standard, Sweden Central) | **Blocking.** Microsoft Learn documents a pay-as-you-go default of 40 RPM; a new pay-as-you-go subscription showed 0. Increase requested on 2026-12-06; `terraform apply` waits for it. |
+
+## Known limitations
+
+- **No real run yet.** No diagnosis, cost or latency in this README comes from a deployment; the tests run the loop against a scripted model.
+- **No evals.** Nothing measures diagnosis quality, and severity is the model's call without a rubric, so the same finding can be rated differently across runs.
+- **Prompt injection is mitigated, not solved.** Resource data goes into the model's context. The read tools are fenced to the landing zone and suspicious remediation commands are flagged, but a human must still review every command before running it.
+- **At-least-once delivery.** Events already diagnosed are skipped on redelivery, but a crash between writing a diagnosis and recording its event can still produce a duplicate.
+- **One resource group.** The sentinel watches a single resource group with Reader on it; several landing zones or a management group would need one deployment each, or a wider scope.
+- **Code deployed from Terraform** through `local-exec` and the Azure CLI: simple for a demo, but app and infrastructure releases are coupled.
 
 ## Repository layout
 
@@ -172,13 +186,12 @@ tests/        unit tests with fakes (python -m unittest discover -s tests -t .)
 
 ## Roadmap
 
-1. Ownership and origin: query Azure Resource Graph resource changes (`changedBy`, `clientType`, `operation`; last 14 days) to find who created or changed the resource and how, and point the remediation at the source, for example the Terraform module, rather than the portal. Reader on the landing zone is enough for Resource Graph; reading the Activity Log through its subscription-level API may need a subscription-scope role.
-2. Re-checks: the agent schedules a Service Bus message to itself ("check again in 2 hours") and closes the finding when the resource is compliant.
-3. Daily digest through a timer-triggered Function that drops an event in the inbox.
-4. Outbox: a `send` tool backed by a second queue.
-5. Human approval before any remediation, through API Management.
-6. More event sources: budget alerts, RBAC changes.
-7. Evals on recorded events, and measured costs.
+1. Re-checks: the agent schedules a Service Bus message to itself ("check again in 2 hours") and closes the finding when the resource is compliant.
+2. Daily digest through a timer-triggered Function that drops an event in the inbox.
+3. Outbox: a `send` tool backed by a second queue.
+4. Human approval before any remediation, through API Management.
+5. More event sources: budget alerts, RBAC changes.
+6. Evals on recorded events, and measured costs.
 
 ## Credits
 

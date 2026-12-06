@@ -18,8 +18,16 @@ locals {
     }
     storage_owner = {
       # Functions runtime, deployment package, memory and diagnoses.
+      # Microsoft Learn gives Blob Data Owner as the minimum for the
+      # identity-based AzureWebJobsStorage connection.
       scope = azurerm_storage_account.this.id
       role  = "Storage Blob Data Owner"
+    }
+    storage_tables = {
+      # Also required by Microsoft Learn for AzureWebJobsStorage: the host
+      # persists diagnostic events in Table Storage.
+      scope = azurerm_storage_account.this.id
+      role  = "Storage Table Data Contributor"
     }
     telemetry_publisher = {
       scope = azurerm_application_insights.this.id

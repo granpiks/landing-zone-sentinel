@@ -51,12 +51,24 @@ def handle_batch(bodies: list[bytes | str], session_id: str | None, deps: Depend
             events.extend(parse_message(body))
         except (ValueError, UnicodeDecodeError):
             log.exception("Skipping a message that is not a JSON event")
-    findings = latest_per_finding([e for e in events if e.compliance_state == "NonCompliant"])
-    if not findings:
+    noncompliant = [e for e in events if e.compliance_state == "NonCompliant"]
+    if not noncompliant:
         log.info("Session %s: %d message(s), no non-compliant finding", session_id, len(bodies))
         return None
 
     deps = deps or default_dependencies()
+    # Idempotency: Service Bus redelivers a batch after a failure. Events that
+    # already led to a diagnosis carry a marker and are skipped, so a retry
+    # neither bills Claude again nor writes duplicate diagnoses.
+    fresh = [
+        e for e in noncompliant
+        if not e.event_id or deps.diagnoses_store.read(f"events/{e.event_id}") is None
+    ]
+    findings = latest_per_finding(fresh)
+    if not findings:
+        log.info("Session %s: every non-compliant event was already diagnosed", session_id)
+        return None
+
     run_id = uuid.uuid4().hex[:8]
     started = datetime.now(timezone.utc)
     toolbox = Toolbox(
@@ -93,7 +105,11 @@ def handle_batch(bodies: list[bytes | str], session_id: str | None, deps: Depend
     }
     deps.diagnoses_store.write(f"runs/{started:%Y/%m/%d}/{run_id}.json", json.dumps(record, indent=2), "application/json")
 
-    if not toolbox.written:
+    if toolbox.written:
+        for event in fresh:
+            if event.event_id:
+                deps.diagnoses_store.write(f"events/{event.event_id}", run_id)
+    else:
         log.error("Run %s ended (%s) without any diagnosis", run_id, result.stop_reason)
     log.info("Run %s done: stop=%s turns=%d usage=%s", run_id, result.stop_reason, result.turns, result.usage)
     return result

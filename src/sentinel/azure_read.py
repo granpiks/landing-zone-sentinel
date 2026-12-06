@@ -106,6 +106,26 @@ class AzureReader:
             return {"found": False, "resource_id": resource_id}
         return {"found": True, "resource": rows[0]}
 
+    def get_resource_changes(self, resource_id: str) -> dict:
+        """Who created or changed the resource, when and through which client,
+        from the resourcechanges table of Azure Resource Graph."""
+        resource_id = self.check_in_scope(resource_id)
+        rows = self._resource_graph(
+            "resourcechanges"
+            " | extend changeTime = todatetime(properties.changeAttributes.timestamp),"
+            " targetResourceId = tostring(properties.targetResourceId)"
+            f" | where targetResourceId =~ '{resource_id}'"
+            " | top 20 by changeTime desc"
+            " | project changeTime, changeType = tostring(properties.changeType),"
+            " changedBy = tostring(properties.changeAttributes.changedBy),"
+            " changedByType = tostring(properties.changeAttributes.changedByType),"
+            " clientType = tostring(properties.changeAttributes.clientType),"
+            " operation = tostring(properties.changeAttributes.operation),"
+            " correlationId = tostring(properties.changeAttributes.correlationId),"
+            " changes = properties.changes"
+        )
+        return {"resource_id": resource_id, "changes": rows}
+
     def get_policy_states(self, resource_id: str) -> dict:
         resource_id = self.check_in_scope(resource_id)
         try:
