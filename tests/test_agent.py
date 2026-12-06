@@ -153,7 +153,9 @@ class AgentLoopTests(unittest.TestCase):
             response("end_turn", text("done")),
         ])
         deps = self.make_deps(client)
-        handle_batch([json.dumps(event()).encode()], session_id="sub", deps=deps)
+        with self.assertRaises(RuntimeError):
+            handle_batch([json.dumps(event()).encode()], session_id="sub", deps=deps)
+        self.assertNotIn("events/evt-1", deps.diagnoses_store.blobs)
         tool_result = client.requests[1]["messages"][-1]["content"][0]
         self.assertTrue(tool_result["is_error"])
         self.assertIn("outside the watched landing zone", tool_result["content"])
@@ -185,6 +187,30 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(len(client.requests), 2)
         self.assertEqual(len([k for k in deps.diagnoses_store.blobs if k.endswith(".md")]), 1)
 
+    def test_finding_without_diagnosis_fails_the_batch_and_is_retried(self):
+        other = "/subscriptions/sub/resourceGroups/rg-lzs-landingzone/providers/Microsoft.Storage/storageAccounts/stother"
+        second = {**event(), "id": "evt-2", "subject": other}
+        bodies = [json.dumps(event()).encode(), json.dumps(second).encode()]
+        # Only the first finding is diagnosed, with a different case and a trailing slash.
+        client = ScriptedClient([
+            response("tool_use", tool_use("t1", "write_diagnosis", {**DIAGNOSIS, "resource_id": RESOURCE.upper() + "/"})),
+            response("end_turn", text("done")),
+            # Redelivery: only the missing finding is sent to the model.
+            response("tool_use", tool_use("t2", "write_diagnosis", {**DIAGNOSIS, "resource_id": other})),
+            response("end_turn", text("done")),
+        ])
+        deps = self.make_deps(client)
+        with self.assertRaisesRegex(RuntimeError, "stother"):
+            handle_batch(bodies, session_id="sub", deps=deps)
+        self.assertIn("events/evt-1", deps.diagnoses_store.blobs)
+        self.assertNotIn("events/evt-2", deps.diagnoses_store.blobs)
+
+        self.assertIsNotNone(handle_batch(bodies, session_id="sub", deps=deps))
+        self.assertIn("events/evt-2", deps.diagnoses_store.blobs)
+        retry_prompt = json.dumps(client.requests[2]["messages"][0])
+        self.assertIn("stother", retry_prompt)
+        self.assertNotIn("stdemo", retry_prompt)
+
     def test_compliant_only_batch_does_not_call_claude(self):
         client = ScriptedClient([])
         deps = self.make_deps(client)
@@ -215,6 +241,42 @@ class CommandFlagTests(unittest.TestCase):
         self.assertIn(f"# FLAGGED: review this line\n{injected}", markdown)
         self.assertNotIn(f"# FLAGGED: review this line\n{safe}", markdown)
 
+    def test_blacklist_bypasses_are_flagged(self):
+        from sentinel.tools import flag_commands
+
+        plain = [
+            DIAGNOSIS["remediation_commands"][0],
+            "az storage account update --name stdemo --resource-group rg-lzs-landingzone --allow-blob-public-access=false",
+            "az policy state trigger-scan --resource-group rg-lzs-landingzone",
+            'az storage account show --ids /subscriptions/sub/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/stdemo --query "allowBlobPublicAccess"',
+        ]
+        bypasses = [
+            "az storage account update -n stdemo --allow-blob-public-access=true",
+            'az storage account update -n stdemo --allow-blob-public-access "true"',
+            "az resource update --ids x --set properties.allowBlobPublicAccess=true",
+            "az storage account update -n stdemo --public-network-access Enabled",
+            "az storage account update -n stdemo --default-action Allow",
+            "az storage account keys list -n stdemo",
+            "az storage account show-connection-string -n stdemo",
+            "az rest --method post --url https://management.azure.com/x",
+            "az storage account update -n stdemo --allow-blob-public-access false\nrm -rf ~",
+            "az tag create --resource-id x --tags k=@/home/op/.ssh/id_rsa",
+            "az storage account update -n $(whoami)",
+            "az storage account update -n stdemo ```",
+            "  az storage account update -n stdemo",
+            'resource "azurerm_storage_account" "x" { allow_nested_items_to_be_public = false }',
+        ]
+        self.assertEqual(flag_commands(plain), [])
+        self.assertEqual(flag_commands(bypasses), bypasses)
+
+    def test_commands_cannot_close_the_code_fence(self):
+        from sentinel.tools import _to_markdown
+
+        hostile = "az x ````\n# Injected heading\n````"
+        markdown = _to_markdown({**DIAGNOSIS, "remediation_commands": [hostile]}, "r1", "now")
+        self.assertIn("`````\n# FLAGGED: review this line\naz x ````", markdown)
+        self.assertIn("````\n`````\n\n## Assumptions", markdown)
+
 
 class ScopeTests(unittest.TestCase):
     def test_scope_prefix_is_not_fooled_by_similar_names(self):
@@ -223,6 +285,15 @@ class ScopeTests(unittest.TestCase):
             reader.check_in_scope(SCOPE + "-evil/providers/x/y/z")
         with self.assertRaises(ScopeError):
             reader.check_in_scope(SCOPE + "/providers/x/y/z' | union secrets")
+        with self.assertRaises(ScopeError):
+            reader.check_in_scope(SCOPE + "/../rg-other/providers/x/y/z")
+        with self.assertRaises(ScopeError):
+            reader.check_in_scope(SCOPE + "/./providers/x/y/z")
+        with self.assertRaises(ScopeError):
+            reader.get_policy_assignment("/subscriptions/sub/resourceGroups/rg/../../../providers/Microsoft.Authorization/policyAssignments/a")
+        self.assertEqual(reader.calls, [])
+        dns = SCOPE + "/providers/Microsoft.Network/dnszones/contoso.com"
+        self.assertEqual(reader.check_in_scope(dns), dns)
         self.assertEqual(reader.check_in_scope(SCOPE.upper() + "/providers/x/y/z"), SCOPE.upper() + "/providers/x/y/z")
 
 

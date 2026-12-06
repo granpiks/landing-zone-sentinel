@@ -105,11 +105,15 @@ def handle_batch(bodies: list[bytes | str], session_id: str | None, deps: Depend
     }
     deps.diagnoses_store.write(f"runs/{started:%Y/%m/%d}/{run_id}.json", json.dumps(record, indent=2), "application/json")
 
-    if toolbox.written:
-        for event in fresh:
-            if event.event_id:
-                deps.diagnoses_store.write(f"events/{event.event_id}", run_id)
-    else:
-        log.error("Run %s ended (%s) without any diagnosis", run_id, result.stop_reason)
+    # Mark only the events whose finding got a diagnosis. A finding left
+    # without one (refusal, max_turns, model skipped it) fails the batch:
+    # Service Bus redelivers it, diagnosed events are skipped, and after
+    # max_delivery_count the messages go to the dead-letter queue.
+    for event in fresh:
+        if event.event_id and event.key() in toolbox.diagnosed:
+            deps.diagnoses_store.write(f"events/{event.event_id}", run_id)
+    missing = [f.resource_id for f in findings if f.key() not in toolbox.diagnosed]
+    if missing:
+        raise RuntimeError(f"Run {run_id} ({result.stop_reason}) left findings without a diagnosis: {missing}")
     log.info("Run %s done: stop=%s turns=%d usage=%s", run_id, result.stop_reason, result.turns, result.usage)
     return result

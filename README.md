@@ -76,7 +76,7 @@ flowchart LR
 - **Explicit building blocks rather than Durable Functions.** Each piece of the pattern is an Azure resource you can point at. Microsoft Agent Framework's durable extension is a valid alternative.
 - **Claude on Foundry, Hosted on Azure** (model version `2`), so inference runs on Azure infrastructure and is billed through the Azure Marketplace.
 - **Read-only by construction.** The agent's tools are four reads (`get_resource`, `get_resource_changes`, `get_policy_states`, `get_policy_assignment`) plus `write_diagnosis` and `memory`, which write only to the sentinel's own storage. The managed identity holds `Reader` on the landing zone, and the tools also refuse any resource ID outside it.
-- **Untrusted input.** Resource names, tags and properties are attacker-controllable in a real tenant. The system prompt tells the model to treat them as data, and the tool fence above limits what a manipulated agent could read. The real risk is the output: a human runs the proposed commands. Commands that chain shell commands, fetch from the network, change RBAC or re-open anonymous access are flagged in the diagnosis, under a warning to review every line.
+- **Untrusted input.** Resource names, tags and properties are attacker-controllable in a real tenant. The system prompt tells the model to treat them as data, and the tool fence above limits what a manipulated agent could read. The real risk is the output: a human runs the proposed commands. Any command that is not one plain `az` command on one line (no shell metacharacters, no `$`, no `@file`) is flagged in the diagnosis, and so are plain `az` commands that read keys or secrets, change RBAC, call `az rest` or re-open access. The flag is a hint, not a sandbox: every line stays under a warning to review it.
 
 ## Security model
 
@@ -164,7 +164,8 @@ Total: about 10 € per month left running, plus about $0.15 per finding. Run `t
 - **No real run yet.** No diagnosis, cost or latency in this README comes from a deployment; the tests run the loop against a scripted model.
 - **No evals.** Nothing measures diagnosis quality, and severity is the model's call without a rubric, so the same finding can be rated differently across runs.
 - **Prompt injection is mitigated, not solved.** Resource data goes into the model's context. The read tools are fenced to the landing zone and suspicious remediation commands are flagged, but a human must still review every command before running it.
-- **At-least-once delivery.** Events already diagnosed are skipped on redelivery, but a crash between writing a diagnosis and recording its event can still produce a duplicate.
+- **At-least-once delivery.** Each event is marked once its finding has a diagnosis, and marked events are skipped on redelivery. A finding left without a diagnosis (refusal, turn limit) fails the batch: Service Bus redelivers it, up to 5 deliveries, each billed, then dead-letters it. Nothing alerts on the dead-letter queue yet. A crash between writing a diagnosis and marking its event can still produce a duplicate.
+- **Memory can be poisoned.** Text read from resources can end up in the agent's memory and influence later runs. Nothing in the code filters what the agent writes there.
 - **One resource group.** The sentinel watches a single resource group with Reader on it; several landing zones or a management group would need one deployment each, or a wider scope.
 - **Code deployed from Terraform** through `local-exec` and the Azure CLI: simple for a demo, but app and infrastructure releases are coupled.
 

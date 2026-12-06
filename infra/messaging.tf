@@ -70,8 +70,9 @@ resource "azapi_resource" "policy_to_inbox" {
             resourceId = azurerm_servicebus_queue.inbox.id
             deliveryAttributeMappings = [
               {
-                # One session per landing zone. Here a landing zone is a
-                # subscription, as in the Cloud Adoption Framework.
+                # One session per subscription. This demo watches one resource
+                # group of it; several watched groups in one subscription would
+                # share a session and be handled one batch at a time.
                 name = "SessionId"
                 type = "Dynamic"
                 properties = {

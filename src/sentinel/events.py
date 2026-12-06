@@ -11,6 +11,11 @@ POLICY_EVENT_TYPES = {
 }
 
 
+def finding_key(resource_id: str, policy_assignment_id: str) -> tuple[str, str]:
+    """One finding = one resource and one assignment, compared case-insensitively."""
+    return (resource_id.rstrip("/").lower(), policy_assignment_id.rstrip("/").lower())
+
+
 @dataclass(frozen=True)
 class PolicyEvent:
     event_id: str
@@ -25,7 +30,7 @@ class PolicyEvent:
     timestamp: str
 
     def key(self) -> tuple[str, str]:
-        return (self.resource_id.lower(), self.policy_assignment_id.lower())
+        return finding_key(self.resource_id, self.policy_assignment_id)
 
     def as_dict(self) -> dict:
         return asdict(self)

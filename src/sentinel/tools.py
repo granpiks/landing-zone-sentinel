@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from .azure_read import ArmError, AzureReader, ScopeError
 from .blobstore import BlobStore
+from .events import finding_key
 from .memory import MemoryTool, ToolOutcome
 
 log = logging.getLogger(__name__)
@@ -142,11 +143,17 @@ ALL_TOOLS = [*READ_TOOLS, WRITE_DIAGNOSIS_TOOL, MEMORY_TOOL]
 
 
 # Remediation commands are generated from resource data that anyone who can
-# edit the resource controls (names, tags, properties). Commands that chain
-# shell commands, fetch from the network, change RBAC or re-open anonymous
-# access are flagged for the operator. A heuristic, not a sandbox.
-_SUSPICIOUS_COMMAND = re.compile(
-    r"[;|&`]|\$\(|\bcurl\b|\bwget\b|role\s+assignment|--allow-blob-public-access\s+true",
+# edit the resource controls (names, tags, properties). Anything that is not
+# one plain `az` command on one line is flagged: no shell metacharacters, no
+# newline, no `@file` (az reads a local file into the argument), no `$`, no
+# backtick. Plain az commands are also flagged when they read secrets, change
+# RBAC, call arbitrary ARM endpoints or re-open access. A hint for the
+# operator, not a sandbox: every command still needs review.
+_PLAIN_AZ = re.compile(r"az [A-Za-z0-9 _./:=,'\"\-]+")
+_RISKY_AZ = re.compile(
+    r"role\s+assignment|\baz\s+rest\b|\baz\s+ad\b|keys\s+list|show-connection-string|generate-sas"
+    r"|credential|secret|allow-?blob-?public-?access\W*true|public-?network-?access\W*enabled"
+    r"|default-?action\W*allow",
     re.IGNORECASE,
 )
 
@@ -156,7 +163,13 @@ REVIEW_WARNING = (
 
 
 def flag_commands(commands: list[str]) -> list[str]:
-    return [c for c in commands if _SUSPICIOUS_COMMAND.search(c)]
+    return [c for c in commands if not _PLAIN_AZ.fullmatch(c) or _RISKY_AZ.search(c)]
+
+
+def _fence(text: str) -> str:
+    """A code fence longer than any backtick run in the text, so the text cannot close it."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def _slug(text: str) -> str:
@@ -169,6 +182,7 @@ def _to_markdown(d: dict, run_id: str, written_at: str) -> str:
         f"# FLAGGED: review this line\n{c}" if c in flagged else c for c in d["remediation_commands"]
     ) or "(none)"
     assumptions = "\n".join(f"- {a}" for a in d["assumptions"]) or "- none"
+    fence = _fence(commands)
     return (
         f"# {d['title']}\n\n"
         f"- Severity: **{d['severity']}** (confidence: {d['confidence']})\n"
@@ -180,7 +194,7 @@ def _to_markdown(d: dict, run_id: str, written_at: str) -> str:
         f"## Risk\n\n{d['risk']}\n\n"
         f"## Proposed remediation (not applied)\n\n{d['remediation']}\n\n"
         f"> {REVIEW_WARNING}\n\n"
-        f"```\n{commands}\n```\n\n"
+        f"{fence}\n{commands}\n{fence}\n\n"
         f"## Assumptions\n\n{assumptions}\n\n"
         "_Written by landing-zone-sentinel. The agent has Reader access only and changed nothing._\n"
     )
@@ -193,6 +207,7 @@ class Toolbox:
     diagnoses: BlobStore
     run_id: str
     written: list[str] = field(default_factory=list)
+    diagnosed: set[tuple[str, str]] = field(default_factory=set)
 
     def execute(self, name: str, tool_input: dict) -> ToolOutcome:
         try:
@@ -238,5 +253,6 @@ class Toolbox:
         self.diagnoses.write(f"{base}.json", json.dumps(record, indent=2), "application/json")
         self.diagnoses.write(f"{base}.md", _to_markdown(d, self.run_id, written_at), "text/markdown; charset=utf-8")
         self.written.append(f"{base}.md")
+        self.diagnosed.add(finding_key(d["resource_id"], d["policy_assignment_id"]))
         log.info("Diagnosis written: %s", base)
         return ToolOutcome(f"Diagnosis recorded at diagnoses/{base}.md")

@@ -5,7 +5,7 @@
 resource "azurerm_policy_definition" "no_public_blob" {
   name         = "${var.prefix}-storage-no-public-blob-access"
   display_name = "Storage accounts should not allow anonymous blob access"
-  description  = "Audits storage accounts whose allowBlobPublicAccess property is true."
+  description  = "Audits storage accounts whose allowBlobPublicAccess property is not false (true or not set)."
   policy_type  = "Custom"
   mode         = "Indexed"
 
@@ -33,8 +33,12 @@ resource "azurerm_policy_definition" "no_public_blob" {
           equals = "Microsoft.Storage/storageAccounts"
         },
         {
-          field  = "Microsoft.Storage/storageAccounts/allowBlobPublicAccess"
-          equals = true
+          # Same test as Microsoft's built-in definition: a missing (null)
+          # property is non-compliant too, not only an explicit true.
+          not = {
+            field  = "Microsoft.Storage/storageAccounts/allowBlobPublicAccess"
+            equals = "false"
+          }
         }
       ]
     }

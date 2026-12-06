@@ -30,6 +30,16 @@ class ScopeError(ValueError):
     pass
 
 
+def _is_safe_id(value: object) -> bool:
+    """A resource ID made of safe characters, without "." or ".." segments
+    (an HTTP client may resolve them and leave the watched scope)."""
+    return (
+        isinstance(value, str)
+        and bool(_SAFE_ID.match(value))
+        and not any(part in (".", "..") for part in value.split("/"))
+    )
+
+
 class ArmError(RuntimeError):
     def __init__(self, status: int, body: str) -> None:
         super().__init__(f"ARM returned {status}: {body[:500]}")
@@ -86,7 +96,7 @@ class AzureReader:
     # -- scope checks --------------------------------------------------------
 
     def check_in_scope(self, resource_id: str) -> str:
-        if not isinstance(resource_id, str) or not _SAFE_ID.match(resource_id):
+        if not _is_safe_id(resource_id):
             raise ScopeError(f"Not a valid Azure resource ID: {resource_id!r}")
         lowered = resource_id.rstrip("/").lower()
         if lowered != self._scope and not lowered.startswith(self._scope + "/"):
@@ -174,7 +184,7 @@ class AzureReader:
         return {"source": self.policy_states_source, "states": rows}
 
     def get_policy_assignment(self, assignment_id: str) -> dict:
-        if not isinstance(assignment_id, str) or not _SAFE_ID.match(assignment_id) or not _ASSIGNMENT.search(assignment_id):
+        if not _is_safe_id(assignment_id) or not _ASSIGNMENT.search(assignment_id):
             raise ScopeError(f"Not a policy assignment ID: {assignment_id!r}")
         if not assignment_id.lower().startswith(f"/subscriptions/{self._subscription.lower()}"):
             raise ScopeError("Only assignments in the watched subscription can be read.")
