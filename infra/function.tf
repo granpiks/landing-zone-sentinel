@@ -16,7 +16,7 @@ resource "azurerm_application_insights" "this" {
   location                      = var.location
   workspace_id                  = azurerm_log_analytics_workspace.this.id
   application_type              = "other"
-  local_authentication_disabled = true # telemetry accepted with Entra ID only
+  local_authentication_enabled  = false # telemetry accepted with Entra ID only
   tags                          = var.tags
 }
 
